@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import PasswordCard from "@/components/PasswordCard";
+import AiTestCard from "@/components/AiTestCard";
 
 type A = {
   visits: number; started: number; completed: number; completionRate: number | null;
@@ -141,6 +142,7 @@ export default function AdminHome() {
 
       <p className="tiny">Data mode: {a.mode}</p>
       <PasswordCard />
+      <AiTestCard />
     </div>
   );
 }
