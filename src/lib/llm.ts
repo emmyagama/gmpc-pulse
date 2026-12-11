@@ -16,20 +16,23 @@
    method; new AQ. keys fail with the legacy ?key= query param).
 
    Resilience chain (per polish call, hard cap ~8s so assessment
-   completion is never delayed or by AI):
-   · transient error (429/5xx) → retry SAME model once after
-     ~0.8s → if still busy, move to NEXT model;
-   · two STRAIGHT timeouts (HTTP 0) → the server cannot reach
-     Google at all — all models share one host, so stop
-     immediately instead of burning the budget;
-   · retired model (404) → skip to next model immediately;
-   · empty/short response → skip to next model;
-   · auth/quota error (400/401/403) → stop (another model won't
-     help) and log;
-   · all models exhausted → polishResults returns null → built-in
-     wording is used. The Test button reports the full chain AND
-     runs a connectivity probe (dns → Gemini API → general
-     internet) so a timeout is self-diagnosing.
+   completion is never delayed by AI):
+   · busy model (429/5xx, incl. "503 high demand") → move to the
+     NEXT model immediately — retrying the busy one wastes budget;
+     pass 2 gives every model a second chance if time remains;
+   · single timeout/network error → next model (could be a blip);
+   · TWO consecutive timeouts → the host is unreachable, stop;
+   · retired model (404) or empty response → next model;
+   · auth/quota error (400/401/403) → stop, another model won't
+     help;
+   · budget exhausted or all models failed → polishResults returns
+     null → built-in wording is used.
+   Each attempt waits patiently up to ~4s (generation under load
+   can take seconds; a fast timeout would false-fail).
+   The Test button runs a connectivity probe FIRST (dns → Gemini
+   API GET → general internet control) so every failure is
+   self-diagnosing: probe green + chain failing = Google-side
+   load, not your setup.
 
    Model chain (Gemini Developer API):
    · gemini-3.8-flash        — current stable flash (GA Sep 2026)
@@ -54,12 +57,10 @@ export type ChainResult = ChainOk | ChainFail;
 export type ChainOpts = {
   fetchImpl?: typeof fetch; // test injection
   budgetMs?: number;        // total wall-clock cap (default 8000)
-  backoffMs?: number;       // pause before a same-model retry (default 800)
 };
 
 const TRANSIENT = new Set([429, 500, 502, 503, 504]);
 const isTransient = (status: number) => status === 0 || TRANSIENT.has(status); // 0 = network/timeout
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 async function generate(
   key: string, model: string, prompt: string, maxTokens: number,
@@ -102,22 +103,22 @@ async function generate(
 }
 
 /**
- * Walk the model chain with retry-on-transient. Stops early on
- * non-retryable errors (bad key/quota) and on double-timeout
- * (host unreachable — every model shares the same host).
+ * Walk the model chain: busy → next model immediately (pass 2 =
+ * second chance for each if budget remains). Stops early on
+ * non-retryable errors and on two consecutive timeouts.
  */
 export async function generateWithFallback(
   key: string, prompt: string, maxTokens: number, opts: ChainOpts = {},
 ): Promise<ChainResult> {
   const fetchImpl = opts.fetchImpl ?? fetch;
   const budget = Math.max(1, opts.budgetMs ?? 8000);
-  const backoff = Math.max(0, opts.backoffMs ?? 800);
   const t0 = Date.now();
   const failures: string[] = [];
   let last: Attempt | null = null;
+  let consecutiveTimeouts = 0;
 
-  for (const model of MODELS) {
-    for (let attempt = 1; ; attempt++) {
+  for (let pass = 1; pass <= 2; pass++) {
+    for (const model of MODELS) {
       const elapsed = Date.now() - t0;
       if (elapsed >= budget) {
         failures.push(`gave up after ${budget}ms budget`);
@@ -126,35 +127,34 @@ export async function generateWithFallback(
         }
         return { ...last, failures };
       }
-      const prevWasTimeout = last?.status === 0;
-      last = await generate(key, model, prompt, maxTokens, Math.min(5000, budget - elapsed), fetchImpl);
+      last = await generate(key, model, prompt, maxTokens, Math.min(4000, budget - elapsed), fetchImpl);
       if (last.ok) return { ...last, failures };
-      console.error(`[llm] ${model} attempt ${attempt} failed (HTTP ${last.status}): ${last.message}`);
+      console.error(`[llm] ${model} pass ${pass} failed (HTTP ${last.status}): ${last.message}`);
 
-      // two straight timeouts → the host is unreachable; other models share it
-      if (last.status === 0 && prevWasTimeout) {
-        failures.push(`${model}: two timeouts — server cannot reach Google, stopping`);
-        return { ...last, failures };
+      if (last.status === 0) {
+        consecutiveTimeouts++;
+        if (consecutiveTimeouts >= 2) {
+          failures.push(`${model}: two consecutive timeouts — server cannot reach Google, stopping`);
+          return { ...last, failures };
+        }
+      } else {
+        consecutiveTimeouts = 0;
       }
       if (last.status === 200) {
-        // empty/short response — a model-specific quirk; try the next model
-        failures.push(`${model}: empty response`);
-        break;
+        failures.push(`${model}: empty response${pass === 2 ? " (2nd try)" : ""}`);
+        continue;
       }
       if (last.modelGone) {
         failures.push(`${model}: retired (HTTP 404)`);
-        break;
+        continue;
       }
       if (!isTransient(last.status)) {
         // auth/quota/validation — another model won't fix it
         failures.push(`${model}: HTTP ${last.status}`);
         return { ...last, failures };
       }
-      // transient (429 / 5xx / single timeout / network): retry once, then move on
-      const willRetry = attempt < 2 && Date.now() - t0 + backoff < budget;
-      failures.push(`${model}: HTTP ${last.status}${willRetry ? " retrying" : ""}`);
-      if (!willRetry) break;
-      await sleep(backoff);
+      // busy/transient → straight to the next model (pass 2 = second chance)
+      failures.push(`${model}: HTTP ${last.status}${pass === 2 ? " (2nd try)" : ""}`);
     }
   }
   if (!last) {
@@ -165,7 +165,7 @@ export async function generateWithFallback(
 
 /* ---------- connectivity probe (admin diagnostics) ----------
    Answers "WHERE does it stall?" — DNS resolution, the Gemini API
-   itself, and a general-internet control — in under ~3.6s worst
+   itself, and a general-internet control — in under ~2.1s worst
    case. Only used by the Test button, never in the results path. */
 
 export type ProbeOpts = {
@@ -266,7 +266,7 @@ export async function polishResults(args: {
 }): Promise<{ text: string; model: string } | null> {
   const key = process.env.GEMINI_API_KEY?.trim();
   if (!key) return null;
-  const result = await generateWithFallback(key, buildPrompt(args), 160); // defaults: 8s budget, 0.8s backoff
+  const result = await generateWithFallback(key, buildPrompt(args), 160); // defaults: 8s budget
   if (!result.ok) {
     // chain already logged every attempt as [llm] lines
     return null; // → built-in wording, results never break
@@ -298,12 +298,16 @@ export async function testAi(): Promise<
     return { ok: false, error: `Cannot reach Google's Gemini API from this server · probe: ${probe.lines}${probe.hint}${tip}` };
   }
 
-  const chainBudget = Math.min(5000, Math.max(2500, 8000 - (Date.now() - t0)));
+  // probe proved key + route; chain gets the remaining, generous time
+  const chainBudget = Math.min(7000, Math.max(3000, 8300 - (Date.now() - t0)));
   const result = await generateWithFallback(key, "Reply with exactly the word: ready", 50, { budgetMs: chainBudget });
   if (!result.ok) {
     let error = `Model ${result.model} → HTTP ${result.status}: ${result.message}`;
     if (result.failures.length > 1) error += ` · chain: ${result.failures.join(" · ")}`;
     error += ` · probe: ${probe.lines}`;
+    if (probe.apiStatus === 200 && (result.status === 0 || result.status === 429 || result.status >= 500)) {
+      error += " → Google is reachable and your key is valid (probe HTTP 200); the generation endpoint is just busy/slow right now — wait a minute and run Test again. Results meanwhile use the built-in wording.";
+    }
     return { ok: false, error: error + tip };
   }
   return {

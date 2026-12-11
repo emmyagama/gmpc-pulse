@@ -32,22 +32,21 @@ function stub(responses: StubResp[], delayMs = 0) {
   return { fetchImpl, calls };
 }
 
-const OPTS = { backoffMs: 5, budgetMs: 5000 };
+const OPTS = { budgetMs: 5000 };
 
-test("503 twice on first model → retries, then succeeds on the next model", async () => {
+test("busy model (503) → straight to the next model, no wasted retry", async () => {
   const { fetchImpl, calls } = stub([
-    { status: 503, body: ERR_BODY("This model is currently experiencing high demand.") },
     { status: 503, body: ERR_BODY("This model is currently experiencing high demand.") },
     { status: 200, body: OK_BODY },
   ]);
   const r = await generateWithFallback("AQ.test-key", "prompt", 50, { ...OPTS, fetchImpl });
   assert.equal(r.ok, true);
   if (r.ok) {
-    assert.equal(r.model, "gemini-3.6-flash"); // fell through 3.8 → 3.6
-    assert.equal(r.failures.length, 2);
+    assert.equal(r.model, "gemini-3.6-flash"); // fell through 3.8 → 3.6 on the FIRST 503
+    assert.equal(r.failures.length, 1);
     assert.ok(r.text.length >= 40);
   }
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 2);
   assert.ok(calls.every((c) => c.includes("hdr=yes")), "key must go in the x-goog-api-key header");
 });
 
@@ -73,42 +72,50 @@ test("404 retired model → skips to next model without retrying the dead one", 
   assert.equal(calls.length, 2); // no retry on 404 — straight to model 2
 });
 
-test("every model busy (503 ×6) → chain exhausts, failure history lists all attempts", async () => {
+test("every model busy (503 ×6) → two full passes, failure history lists all attempts", async () => {
   const busy = { status: 503, body: ERR_BODY("high demand") };
   const { fetchImpl, calls } = stub([busy, busy, busy, busy, busy, busy]);
   const r = await generateWithFallback("k", "prompt", 50, { ...OPTS, fetchImpl });
   assert.equal(r.ok, false);
   if (!r.ok) {
-    assert.equal(r.model, "gemini-3.1-flash-lite"); // died on the last model
-    assert.equal(r.failures.length, 6);             // 3 models × 2 attempts each
+    assert.equal(r.model, "gemini-3.1-flash-lite"); // died on the last model of pass 2
+    assert.equal(r.failures.length, 6);             // 3 models × 2 passes
+    assert.ok(r.failures.some((f) => f.includes("2nd try")));
   }
   assert.equal(calls.length, 6);
 });
 
-test("single network failure is transient → retried on the same model", async () => {
-  const { fetchImpl, calls } = stub(["network", { status: 200, body: OK_BODY }]);
+test("single timeout → advances to next model (might just be a blip)", async () => {
+  const { fetchImpl, calls } = stub(["abort", { status: 200, body: OK_BODY }]);
   const r = await generateWithFallback("k", "prompt", 50, { ...OPTS, fetchImpl });
   assert.equal(r.ok, true);
-  if (r.ok) assert.equal(r.model, "gemini-3.8-flash"); // recovered in place
+  if (r.ok) assert.equal(r.model, "gemini-3.6-flash"); // recovered on model 2
   assert.equal(calls.length, 2);
 });
 
-test("TWO straight timeouts → stops the chain (all models share one host)", async () => {
+test("busy pass 1 → second chance in pass 2 succeeds", async () => {
+  const busy = { status: 503, body: ERR_BODY("high demand") };
+  const { fetchImpl, calls } = stub([busy, busy, busy, { status: 200, body: OK_BODY }]);
+  const r = await generateWithFallback("k", "prompt", 50, { ...OPTS, fetchImpl });
+  assert.equal(r.ok, true);
+  if (r.ok) assert.equal(r.model, "gemini-3.8-flash"); // 3.8 got its second chance and answered
+  assert.equal(calls.length, 4);
+});
+
+test("TWO consecutive timeouts → stops the chain (host unreachable)", async () => {
   const { fetchImpl, calls } = stub(["abort", "abort", { status: 200, body: OK_BODY }]);
   const r = await generateWithFallback("k", "prompt", 50, { ...OPTS, fetchImpl });
   assert.equal(r.ok, false);
   if (!r.ok) {
     assert.equal(r.status, 0);
-    assert.ok(r.failures.some((f) => f.includes("two timeouts")), "must explain the stop");
+    assert.ok(r.failures.some((f) => f.includes("two consecutive timeouts")), "must explain the stop");
   }
-  assert.equal(calls.length, 2); // does NOT waste attempts on other models
+  assert.equal(calls.length, 2); // does NOT waste a third attempt
 });
 
 test("budget cap stops the chain (never blocks assessment completion)", async () => {
   const { fetchImpl, calls } = stub([{ status: 503, body: ERR_BODY("high demand") }], 10);
-  const r = await generateWithFallback("k", "prompt", 50, {
-    fetchImpl, backoffMs: 60000, budgetMs: 1, // any backoff/retry would blow the budget
-  });
+  const r = await generateWithFallback("k", "prompt", 50, { fetchImpl, budgetMs: 1 });
   assert.equal(r.ok, false);
   if (!r.ok) assert.equal(r.status, 503); // reports the real error, not a crash
   assert.equal(calls.length, 1); // budget checked before any further attempt

@@ -23,9 +23,10 @@ export default function AiTestCard() {
       <p className="tiny" style={{ marginTop: 0 }}>
         Optional: rewrites each results intro for the reader&rsquo;s industry and profile.
         Scores are never affected. Model chain: <b>gemini-3.8-flash → gemini-3.6-flash → gemini-3.1-flash-lite</b> —
-        busy models (HTTP 503/429) are retried once, then passed down the chain; if all are busy,
-        results use the built-in wording (whole step capped at ~8s). On failure it also prints a
-        connectivity probe (dns → Gemini API → general internet) so timeouts self-diagnose.
+        busy models (HTTP 503/429) pass straight to the next model (each attempt waits up to ~4s);
+        if all are busy, results use the built-in wording (step capped at ~8s). On failure it
+        prints a connectivity probe (dns → Gemini API → general internet) so every error
+        self-diagnoses — a green probe with a failing chain means Google-side load, not your setup.
       </p>
       <div className="row">
         <button className="btn sm gold" onClick={test} disabled={busy}>
