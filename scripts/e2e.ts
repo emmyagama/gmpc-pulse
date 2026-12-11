@@ -115,6 +115,19 @@ async function main() {
   const repHtml = await rep.text();
   ok("report has priorities", repHtml.includes("Top three priorities"));
 
+  /* 9b. repolish route: graceful without AI key + per-token rate limit */
+  const rp404 = await j("POST", "/api/assessments/NOPE123XYZ/repolish");
+  ok("repolish unknown token 404", rp404.status === 404);
+  let rpOk = 0, rp429 = false, rpFirstErr = "";
+  for (let i = 0; i < 6; i++) {
+    const rp = await j("POST", `/api/assessments/${micro.token}/repolish`);
+    if (i === 0) rpFirstErr = rp.data?.error || "";
+    if (rp.status === 400) rpOk++;
+    if (rp.status === 429) rp429 = true;
+  }
+  ok("repolish graceful without AI key", rpOk >= 1 && /GEMINI_API_KEY|not configured/i.test(rpFirstErr), rpFirstErr.slice(0, 80));
+  ok("repolish rate-limited per token (5/hour)", rpOk === 5 && rp429, `ok=${rpOk} saw429=${rp429}`);
+
   /* 10. admin auth */
   const noAuth = await j("GET", "/api/admin/leads");
   ok("admin API blocked without session", noAuth.status === 401);

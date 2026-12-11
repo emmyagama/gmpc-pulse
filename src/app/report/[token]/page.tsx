@@ -21,6 +21,7 @@ export default async function Report({ params }: { params: Promise<{ token: stri
   const profile = parse(row.profile) || {};
   const scores = row.scores ? parse(row.scores) : scoreAssessment(answers, selection, bank);
   const persona = row.persona ? parse(row.persona) : detectPersona(scores, answers, bank);
+  const polish = row.polish ? parse(row.polish) : null;
   const recs = buildRecommendations(scores, persona, bank);
   const tops = topPriorities(scores, 3);
   const band = scores.band;
@@ -68,6 +69,16 @@ export default async function Report({ params }: { params: Promise<{ token: stri
             </p>
           </div>
         </div>
+
+        {/* AI advisor note (same text as results page; part of the printable report) */}
+        {polish?.text && (
+          <div className="report-sec">
+            <p className="tiny" style={{ letterSpacing: ".12em", textTransform: "uppercase", fontWeight: 700, color: "var(--brown)", margin: "0 0 6px" }}>
+              Advisor&rsquo;s note
+            </p>
+            <p className="advisor-note" style={{ margin: 0 }}>{polish.text}</p>
+          </div>
+        )}
 
         {/* dimension scores */}
         <div className="report-sec">

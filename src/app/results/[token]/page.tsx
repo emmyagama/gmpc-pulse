@@ -6,6 +6,7 @@ import { buildRecommendations, topPriorities, personaHint } from "@/lib/engine/r
 import { ScoreRing, Radar, DimBars, tintFor } from "@/components/charts";
 import ConsultForm from "@/components/ConsultForm";
 import PrintButton from "@/components/PrintButton";
+import RegenerateNote from "@/components/RegenerateNote";
 
 export const dynamic = "force-dynamic";
 
@@ -73,6 +74,7 @@ export default async function Results({ params }: { params: Promise<{ token: str
             <div className="row" style={{ marginTop: 14 }}>
               <a className="btn ghost sm" href={`/report/${token}`} target="_blank">Open printable report</a>
               <PrintButton />
+              {polish?.text && <RegenerateNote token={token} />}
               <a className="btn ghost sm" href="/start">Retake later</a>
             </div>
           </div>
