@@ -57,5 +57,5 @@ export async function POST(_req: Request, ctx: { params: Promise<{ token: string
   await q1("UPDATE assessments SET polish = $2, updated_at = now() WHERE token = $1", [
     token, JSON.stringify(polish),
   ]);
-  return NextResponse.json({ ok: true, text: polish.text, model: polish.model });
+  return NextResponse.json({ ok: true, text: polish.text, model: polish.model, meta: polish.meta });
 }

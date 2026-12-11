@@ -15,37 +15,41 @@
    Auth transport: x-goog-api-key HEADER (Google's documented
    method; new AQ. keys fail with the legacy ?key= query param).
 
+   Completeness guarantee (added after a stored note was cut
+   mid-sentence — JSONB stored exactly what Google returned, so
+   the cut happened inside the response: thinking consumed the
+   output-token budget and Google stopped mid-sentence):
+   · thinking is DISABLED via generationConfig.thinkingConfig
+     { thinkingBudget: 0 } when Google accepts the field; if the
+     API rejects it (400), we retry once WITHOUT the field;
+   · output caps raised far above any plausible answer
+     (polish 4096, test 2048);
+   · any response Google marks INCOMPLETE — finishReason
+     MAX_TOKENS / SAFETY / RECITATION — is REJECTED and the
+     chain advances: a cut answer is never stored;
+   · finishReason + token usage are logged ([llm] … finish=…
+     usage=…) and stored in polish.meta for inspection.
+
    Resilience chain (per polish call, hard cap ~8s so assessment
    completion is never delayed by AI):
    · busy model (429/5xx, incl. "503 high demand") → move to the
-     NEXT model immediately — retrying the busy one wastes budget;
-     pass 2 gives every model a second chance if time remains;
+     NEXT model immediately — pass 2 gives each a second chance;
    · single timeout/network error → next model (could be a blip);
-   · TWO consecutive timeouts → the host is unreachable, stop;
-   · retired model (404) or empty response → next model;
-   · auth/quota error (400/401/403) → stop, another model won't
-     help;
-   · budget exhausted or all models failed → polishResults returns
-     null → built-in wording is used.
-   Each attempt waits patiently up to ~4s (generation under load
-   can take seconds; a fast timeout would false-fail).
-   Acceptance length is per path: the Test prompt expects a short
-   answer ("ready") so minTextLen=1 there; real polish paragraphs
-   must be ≥40 chars (minTextLen=40). Output budgets are generous
-   (400/700 tokens) because "thinking" models can consume small
-   budgets entirely and return empty content.
+   · TWO consecutive timeouts → host unreachable, stop;
+   · retired model (404) or incomplete/empty response → next model;
+   · auth/quota error (400/401/403) → stop;
+   · exhausted → polishResults returns null → built-in wording.
+   Acceptance length is per path: Test prompt expects a short
+   answer ("ready") → minTextLen=1; polish paragraphs ≥40 chars.
    The Test button runs a connectivity probe FIRST (dns → Gemini
-   API GET → general internet control) so every failure is
-   self-diagnosing: probe green + chain failing = Google-side
-   load, not your setup.
+   API GET → general internet) so failures self-diagnose.
 
    Model chain (Gemini Developer API):
-   · gemini-3.6-flash        — first choice (answered consistently
+   · gemini-3.6-flash        — first choice (answered consistently)
    · gemini-3.1-flash-lite   — cheap long-lived fallback
    gemini-2.0-flash: shut down 2026-06-01 (404) — never used.
-   gemini-3.8-flash: dropped from the chain after it repeatedly
-   congested on free-tier accounts (503/timeouts) while 3.6
-   answered — re-add only after live evidence says it's healthy.
+   gemini-3.8-flash: dropped after it repeatedly congested on
+   free-tier accounts (503/timeouts) while 3.6 answered.
    ============================================================ */
 import type { PersonaResult, ScoreResult, Profile, BankDoc } from "./engine/types";
 import { promises as dnsPromises } from "node:dns";
@@ -53,9 +57,11 @@ import { promises as dnsPromises } from "node:dns";
 const BASE = "https://generativelanguage.googleapis.com/v1beta/models";
 const MODELS = ["gemini-3.6-flash", "gemini-3.1-flash-lite"];
 
+export type Meta = { finishReason: string | null; usage: Record<string, any> | null };
+
 type Attempt =
-  | { ok: true; text: string; model: string; ms: number }
-  | { ok: false; model: string; status: number; message: string; modelGone: boolean };
+  | { ok: true; text: string; model: string; ms: number; meta: Meta }
+  | { ok: false; model: string; status: number; message: string; modelGone: boolean; meta?: Meta };
 
 type ChainOk = Attempt & { ok: true; failures: string[] };
 type ChainFail = Attempt & { ok: false; failures: string[] };
@@ -75,40 +81,83 @@ async function generate(
   timeoutMs: number, fetchImpl: typeof fetch,
 ): Promise<Attempt> {
   const started = Date.now();
-  try {
+  const url = `${BASE}/${model}:generateContent`;
+  const mkBody = (thinking: boolean) => JSON.stringify({
+    contents: [{ parts: [{ text: prompt }] }],
+    generationConfig: {
+      maxOutputTokens: maxTokens,
+      temperature: 0.7,
+      ...(thinking ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
+    },
+  });
+  const post = async (thinking: boolean) => {
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), timeoutMs);
-    const res = await fetchImpl(`${BASE}/${model}:generateContent`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-goog-api-key": key },
-      signal: ctl.signal,
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }] }],
-        generationConfig: { maxOutputTokens: maxTokens, temperature: 0.7 },
-      }),
-    });
-    clearTimeout(timer);
-    const bodyText = await res.text();
+    try {
+      const res = await fetchImpl(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+        signal: ctl.signal,
+        body: mkBody(thinking),
+      });
+      const bodyText = await res.text();
+      return { res, bodyText };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  try {
+    // first try with thinking disabled (fast, cheap, can't eat the budget)
+    let { res, bodyText } = await post(true);
+    if (!res.ok) {
+      let m = "";
+      try { m = JSON.parse(bodyText)?.error?.message || ""; } catch {}
+      if (res.status === 400 && /thinking|unknown|unexpected|invalid/i.test(m)) {
+        console.log(`[llm] ${model}: thinkingConfig rejected (${m.slice(0, 140)}) — retrying without it`);
+        ({ res, bodyText } = await post(false));
+      }
+    }
     if (!res.ok) {
       let message = bodyText.slice(0, 500);
       try { message = JSON.parse(bodyText)?.error?.message || message; } catch {}
       const modelGone = res.status === 404 || /not found|no longer available|is not supported/i.test(message);
       return { ok: false, model, status: res.status, message, modelGone };
     }
+
+    let parsed: any = null;
+    try { parsed = JSON.parse(bodyText); } catch {}
+    const fr: string | null = parsed?.candidates?.[0]?.finishReason ?? null;
+    const usage = parsed?.usageMetadata ?? null;
+    const meta: Meta = { finishReason: fr, usage };
+
+    // completeness guarantee: never store a cut/blocked answer
+    if (fr === "MAX_TOKENS") {
+      return {
+        ok: false, model, status: 200, meta,
+        message: `Google stopped the answer at the ${maxTokens}-token cap (finishReason=MAX_TOKENS) — incomplete`,
+        modelGone: false,
+      };
+    }
+    if (fr === "SAFETY" || fr === "RECITATION") {
+      return { ok: false, model, status: 200, meta, message: `Blocked by Google's ${fr} filter`, modelGone: false };
+    }
+
     let text = "";
     try {
-      const parts = JSON.parse(bodyText)?.candidates?.[0]?.content?.parts ?? [];
+      const parts = parsed?.candidates?.[0]?.content?.parts ?? [];
       // skip "thinking" parts — only the visible answer counts
       text = parts.filter((p: any) => !p.thought).map((p: any) => p.text || "").join("").trim();
     } catch {}
     if (!text || text.length < minTextLen) {
       return {
-        ok: false, model, status: 200,
-        message: `Empty or too-short response (${text.length} chars, need ≥${minTextLen})`,
+        ok: false, model, status: 200, meta,
+        message: `Empty or too-short response (${text.length} chars, need ≥${minTextLen}${fr ? `, finish=${fr}` : ""})`,
         modelGone: false,
       };
     }
-    return { ok: true, text, model, ms: Date.now() - started };
+    const ms = Date.now() - started;
+    console.log(`[llm] ${model} ok ${ms}ms finish=${fr ?? "?"} usage=${usage ? JSON.stringify(usage) : "n/a"}`);
+    return { ok: true, text, model, ms, meta };
   } catch (e: any) {
     return {
       ok: false, model, status: 0,
@@ -158,7 +207,7 @@ export async function generateWithFallback(
         consecutiveTimeouts = 0;
       }
       if (last.status === 200) {
-        failures.push(`${model}: empty response${pass === 2 ? " (2nd try)" : ""}`);
+        failures.push(`${model}: ${last.message}${pass === 2 ? " (2nd try)" : ""}`);
         continue;
       }
       if (last.modelGone) {
@@ -269,7 +318,7 @@ function buildPrompt(args: {
     `Weakest areas (priorities): ${priorities.join(", ")}.`,
     `Reader profile: ${personaCopy.name} — ${personaCopy.speak}`,
     `Their likely reaction to advice: they value ${personaCopy.wants} and reject ${personaCopy.rejects}.`,
-    "Rules: no greeting, no headings, no numbers beyond what is given, no em dashes, plain words, address them as 'you'.",
+    "Rules: no greeting, no headings, no numbers beyond what is given, no em dashes, plain words, address them as 'you'. Finish with a complete sentence.",
     "Sound like a sharp human advisor, not a marketing bot.",
   ].join("\n");
 }
@@ -280,16 +329,17 @@ export async function polishResults(args: {
   profile: Profile;
   bank: BankDoc;
   priorities: string[];
-}): Promise<{ text: string; model: string } | null> {
+}): Promise<{ text: string; model: string; meta: Meta } | null> {
   const key = process.env.GEMINI_API_KEY?.trim();
   if (!key) return null;
-  // 700 tokens: thinking models can burn small budgets and return empty content
-  const result = await generateWithFallback(key, buildPrompt(args), 700, { minTextLen: 40 });
+  // 4096 cap: 'thinking' models can consume large budgets; an incomplete
+  // answer (finishReason=MAX_TOKENS) is rejected by generate() anyway.
+  const result = await generateWithFallback(key, buildPrompt(args), 4096, { minTextLen: 40 });
   if (!result.ok) {
     // chain already logged every attempt as [llm] lines
     return null; // → built-in wording, results never break
   }
-  return { text: result.text, model: result.model };
+  return { text: result.text, model: result.model, meta: result.meta };
 }
 
 /* Admin diagnostic: probe FIRST (fast, definitive), then chain.
@@ -319,7 +369,7 @@ export async function testAi(): Promise<
   // probe proved key + route; chain gets the remaining, generous time.
   // minTextLen=1: the test prompt expects a SHORT answer ("ready").
   const chainBudget = Math.min(7000, Math.max(3000, 8300 - (Date.now() - t0)));
-  const result = await generateWithFallback(key, "Reply with exactly the word: ready", 400, {
+  const result = await generateWithFallback(key, "Reply with exactly the word: ready", 2048, {
     budgetMs: chainBudget, minTextLen: 1,
   });
   if (!result.ok) {

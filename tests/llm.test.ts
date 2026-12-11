@@ -5,13 +5,15 @@ import { generateWithFallback, probeConnectivity } from "../src/lib/llm";
 /* Offline tests for the resilience chain + connectivity probe —
    no network, stubbed responses mirroring real Google behaviour:
    503 high demand, 404 retired model, 401 bad key, network stalls,
-   short "ready" answers, thinking-model empty content. */
+   short "ready" answers, thinking-model empty content, and the
+   completeness guarantee (finishReason=MAX_TOKENS must never pass). */
 
 const OK_BODY = JSON.stringify({
-  candidates: [{ content: { parts: [{ text: "ready ".repeat(12).trim() }] } }],
+  candidates: [{ finishReason: "STOP", content: { parts: [{ text: "ready ".repeat(12).trim() }] } }],
+  usageMetadata: { promptTokenCount: 12, candidatesTokenCount: 42 },
 });
 const READY_BODY = JSON.stringify({
-  candidates: [{ content: { parts: [{ text: "ready" }] } }],
+  candidates: [{ finishReason: "STOP", content: { parts: [{ text: "ready" }] } }],
 });
 const EMPTY_BODY = JSON.stringify({ candidates: [{ content: { parts: [] } }] });
 const ERR_BODY = (m: string) => JSON.stringify({ error: { message: m } });
@@ -21,8 +23,10 @@ type StubResp = { status: number; body: string } | "network" | "abort";
 function stub(responses: StubResp[], delayMs = 0) {
   let i = 0;
   const calls: string[] = [];
-  const fetchImpl = (async (url: unknown, init?: { headers?: Record<string, string> }) => {
+  const bodies: string[] = [];
+  const fetchImpl = (async (url: unknown, init?: { headers?: Record<string, string>; body?: string }) => {
     calls.push(`${String(url)}|hdr=${init?.headers?.["x-goog-api-key"] ? "yes" : "NO"}`);
+    bodies.push(String(init?.body ?? ""));
     if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
     const r = responses[Math.min(i, responses.length - 1)];
     i++;
@@ -34,7 +38,7 @@ function stub(responses: StubResp[], delayMs = 0) {
       text: async () => r.body,
     } as unknown as Response;
   }) as typeof fetch;
-  return { fetchImpl, calls };
+  return { fetchImpl, calls, bodies };
 }
 
 const OPTS = { budgetMs: 5000 };
@@ -128,7 +132,6 @@ test("budget cap stops the chain (never blocks assessment completion)", async ()
 });
 
 test("short test answer \"ready\" accepted only when minTextLen allows it", async () => {
-  // with minTextLen=1 (the Test path) a correct 5-char "ready" is a SUCCESS
   const a = stub([{ status: 200, body: READY_BODY }]);
   const r1 = await generateWithFallback("k", "Reply with exactly the word: ready", 400, {
     ...OPTS, fetchImpl: a.fetchImpl, minTextLen: 1,
@@ -136,13 +139,12 @@ test("short test answer \"ready\" accepted only when minTextLen allows it", asyn
   assert.equal(r1.ok, true);
   if (r1.ok) assert.equal(r1.text, "ready");
 
-  // with the default minTextLen=40 (the polish path) the same answer is rejected
   const b = stub([{ status: 200, body: READY_BODY }]);
   const r2 = await generateWithFallback("k", "prompt", 700, { ...OPTS, fetchImpl: b.fetchImpl });
   assert.equal(r2.ok, false);
   if (!r2.ok) {
     assert.equal(r2.status, 200);
-    assert.match(r2.message, /5 chars, need ≥40/); // diagnostic shows the real length
+    assert.match(r2.message, /5 chars, need ≥40/);
   }
 });
 
@@ -152,6 +154,45 @@ test("thinking-model empty content (0 chars) is rejected with a clear count", as
   assert.equal(r.ok, true); // empty on 3.6 → advanced to 3.1-lite which answered
   if (r.ok) assert.equal(r.model, "gemini-3.1-flash-lite");
   assert.equal(calls.length, 2);
+});
+
+test("CUT answer (finishReason=MAX_TOKENS) is rejected and the chain advances — never stored", async () => {
+  const cut = JSON.stringify({
+    candidates: [{
+      finishReason: "MAX_TOKENS",
+      content: { parts: [{ text: "Your strong operations keep your transport business moving, giving you a healthy score of 62/100. But" }] },
+    }],
+    usageMetadata: { promptTokenCount: 120, candidatesTokenCount: 700, thoughtsTokenCount: 670 },
+  });
+  const { fetchImpl, calls } = stub([{ status: 200, body: cut }, { status: 200, body: OK_BODY }]);
+  const r = await generateWithFallback("k", "prompt", 4096, { ...OPTS, fetchImpl });
+  assert.equal(r.ok, true); // fell to the next model instead of storing the cut text
+  if (r.ok) {
+    assert.equal(r.model, "gemini-3.1-flash-lite");
+    assert.ok(r.failures.some((f) => f.includes("MAX_TOKENS")), "cut must be reported");
+    assert.ok(r.text.length >= 40 && !r.text.includes("But"), "stores only the complete answer");
+  }
+  assert.equal(calls.length, 2);
+});
+
+test("thinkingConfig rejected by Google → retried once WITHOUT the field", async () => {
+  const reject = { status: 400, body: ERR_BODY('Unknown field "thinkingConfig".') };
+  const { fetchImpl, calls, bodies } = stub([reject, { status: 200, body: OK_BODY }]);
+  const r = await generateWithFallback("k", "prompt", 4096, { ...OPTS, fetchImpl });
+  assert.equal(r.ok, true);
+  assert.equal(calls.length, 2);
+  assert.ok(bodies[0].includes("thinkingConfig"), "first attempt asks Google to skip thinking");
+  assert.ok(!bodies[1].includes("thinkingConfig"), "fallback drops the field");
+});
+
+test("successful responses carry finishReason + usage metadata", async () => {
+  const { fetchImpl } = stub([{ status: 200, body: OK_BODY }]);
+  const r = await generateWithFallback("k", "prompt", 4096, { ...OPTS, fetchImpl });
+  assert.equal(r.ok, true);
+  if (r.ok) {
+    assert.equal(r.meta.finishReason, "STOP");
+    assert.equal(r.meta.usage?.candidatesTokenCount, 42);
+  }
 });
 
 test("probe: API timeout + working internet → pinpointed diagnosis", async () => {
