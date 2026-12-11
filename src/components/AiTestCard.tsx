@@ -11,7 +11,7 @@ export default function AiTestCard() {
     try {
       const res = await fetch("/api/admin/ai-test", { method: "POST" });
       const d = await res.json();
-      if (d.ok) setOut({ ok: true, text: `✓ Connected — model ${d.model} replied in ${d.ms}ms: “${d.sample}…”` });
+      if (d.ok) setOut({ ok: true, text: `✓ Connected — model ${d.model} replied in ${d.ms}ms${d.note || ""}: “${d.sample}…”` });
       else setOut({ ok: false, text: d.error || d.error?.error || "Test failed." });
     } catch (e: any) { setOut({ ok: false, text: String(e.message || e) }); }
     setBusy(false);
@@ -22,7 +22,9 @@ export default function AiTestCard() {
       <p className="eyebrow" style={{ marginBottom: 8 }}>AI result polish (Google AI Studio)</p>
       <p className="tiny" style={{ marginTop: 0 }}>
         Optional: rewrites each results intro for the reader&rsquo;s industry and profile.
-        Scores are never affected. Current model chain: <b>gemini-3.8-flash → gemini-3.6-flash → gemini-3.1-flash-lite</b>.
+        Scores are never affected. Model chain: <b>gemini-3.8-flash → gemini-3.6-flash → gemini-3.1-flash-lite</b> —
+        busy models (HTTP 503/429) are retried once, then passed down the chain; if all are busy,
+        results use the built-in wording (whole step capped at ~8s).
       </p>
       <div className="row">
         <button className="btn sm gold" onClick={test} disabled={busy}>
