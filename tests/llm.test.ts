@@ -1,17 +1,17 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { generateWithFallback } from "../src/lib/llm";
+import { generateWithFallback, probeConnectivity } from "../src/lib/llm";
 
-/* Offline tests for the resilience chain — no network, stubbed responses.
-   Scenarios mirror real Google behaviours: 503 high demand, 404 retired
-   model, 401 bad key, network failure, and the total-time budget. */
+/* Offline tests for the resilience chain + connectivity probe —
+   no network, stubbed responses mirroring real Google behaviour:
+   503 high demand, 404 retired model, 401 bad key, network stalls. */
 
 const OK_BODY = JSON.stringify({
   candidates: [{ content: { parts: [{ text: "ready ".repeat(12).trim() }] } }],
 });
 const ERR_BODY = (m: string) => JSON.stringify({ error: { message: m } });
 
-type StubResp = { status: number; body: string } | "network";
+type StubResp = { status: number; body: string } | "network" | "abort";
 
 function stub(responses: StubResp[], delayMs = 0) {
   let i = 0;
@@ -22,6 +22,7 @@ function stub(responses: StubResp[], delayMs = 0) {
     const r = responses[Math.min(i, responses.length - 1)];
     i++;
     if (r === "network") throw new TypeError("fetch failed");
+    if (r === "abort") throw Object.assign(new Error("This operation was aborted"), { name: "AbortError" });
     return {
       ok: r.status >= 200 && r.status < 300,
       status: r.status,
@@ -84,12 +85,23 @@ test("every model busy (503 ×6) → chain exhausts, failure history lists all a
   assert.equal(calls.length, 6);
 });
 
-test("network failure is transient → retried on the same model", async () => {
+test("single network failure is transient → retried on the same model", async () => {
   const { fetchImpl, calls } = stub(["network", { status: 200, body: OK_BODY }]);
   const r = await generateWithFallback("k", "prompt", 50, { ...OPTS, fetchImpl });
   assert.equal(r.ok, true);
   if (r.ok) assert.equal(r.model, "gemini-3.8-flash"); // recovered in place
   assert.equal(calls.length, 2);
+});
+
+test("TWO straight timeouts → stops the chain (all models share one host)", async () => {
+  const { fetchImpl, calls } = stub(["abort", "abort", { status: 200, body: OK_BODY }]);
+  const r = await generateWithFallback("k", "prompt", 50, { ...OPTS, fetchImpl });
+  assert.equal(r.ok, false);
+  if (!r.ok) {
+    assert.equal(r.status, 0);
+    assert.ok(r.failures.some((f) => f.includes("two timeouts")), "must explain the stop");
+  }
+  assert.equal(calls.length, 2); // does NOT waste attempts on other models
 });
 
 test("budget cap stops the chain (never blocks assessment completion)", async () => {
@@ -101,4 +113,47 @@ test("budget cap stops the chain (never blocks assessment completion)", async ()
   if (!r.ok) assert.equal(r.status, 503); // reports the real error, not a crash
   assert.equal(calls.length, 1); // budget checked before any further attempt
   assert.ok(r.failures.some((f) => f.includes("budget")));
+});
+
+test("probe: API timeout + working internet → pinpointed diagnosis", async () => {
+  type ProbeResp = { status: number; body: string } | "abort";
+  const responses: Record<string, ProbeResp> = {
+    "v1beta/models": "abort",
+    "generate_204": { status: 204, body: "" },
+  };
+  const fetchImpl = (async (url: unknown) => {
+    const href = String(url);
+    const r: ProbeResp =
+      Object.entries(responses).find(([k]) => href.includes(k))?.[1] ?? { status: 500, body: "" };
+    if (r === "abort") throw Object.assign(new Error("aborted"), { name: "AbortError" });
+    return { ok: r.status >= 200 && r.status < 300, status: r.status, text: async () => r.body } as unknown as Response;
+  }) as typeof fetch;
+  const p = await probeConnectivity("AQ.x", {
+    fetchImpl,
+    lookup: async () => [{ address: "142.250.1.1", family: 4 }],
+  });
+  assert.equal(p.reachable, false);
+  assert.ok(p.lines.includes("dns → v4 142.250.1.1"));
+  assert.ok(p.lines.includes("Gemini API → TIMEOUT after 1800ms"));
+  assert.ok(p.lines.includes("general internet → HTTP 204"));
+  assert.match(p.hint, /NOT Google's Gemini API/);
+});
+
+test("probe: Google's own key rejection is detected (keyRejected)", async () => {
+  const fetchImpl = (async (url: unknown) => {
+    const isModels = String(url).includes("v1beta/models");
+    return {
+      ok: false,
+      status: isModels ? 400 : 204,
+      text: async () => (isModels ? ERR_BODY("API key not valid. Please pass a valid API key.") : ""),
+    } as unknown as Response;
+  }) as typeof fetch;
+  const p = await probeConnectivity("bad", {
+    fetchImpl,
+    lookup: async () => [{ address: "142.250.1.1", family: 4 }],
+  });
+  assert.equal(p.keyRejected, true);
+  assert.equal(p.apiStatus, 400);
+  assert.match(p.apiMessage, /API key not valid/);
+  assert.equal(p.reachable, true);
 });

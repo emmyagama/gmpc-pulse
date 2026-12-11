@@ -16,15 +16,20 @@
    method; new AQ. keys fail with the legacy ?key= query param).
 
    Resilience chain (per polish call, hard cap ~8s so assessment
-   completion is never delayed by AI):
-   · transient error (429/5xx/network/timeout) → retry SAME model
-     once after ~0.8s → if still busy, move to NEXT model;
+   completion is never delayed or by AI):
+   · transient error (429/5xx) → retry SAME model once after
+     ~0.8s → if still busy, move to NEXT model;
+   · two STRAIGHT timeouts (HTTP 0) → the server cannot reach
+     Google at all — all models share one host, so stop
+     immediately instead of burning the budget;
    · retired model (404) → skip to next model immediately;
    · empty/short response → skip to next model;
    · auth/quota error (400/401/403) → stop (another model won't
      help) and log;
    · all models exhausted → polishResults returns null → built-in
-     wording is used. Test button reports the full chain.
+     wording is used. The Test button reports the full chain AND
+     runs a connectivity probe (dns → Gemini API → general
+     internet) so a timeout is self-diagnosing.
 
    Model chain (Gemini Developer API):
    · gemini-3.8-flash        — current stable flash (GA Sep 2026)
@@ -33,6 +38,7 @@
    gemini-2.0-flash was shut down 2026-06-01 (404) and is NOT used.
    ============================================================ */
 import type { PersonaResult, ScoreResult, Profile, BankDoc } from "./engine/types";
+import { promises as dnsPromises } from "node:dns";
 
 const BASE = "https://generativelanguage.googleapis.com/v1beta/models";
 const MODELS = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.1-flash-lite"];
@@ -97,8 +103,8 @@ async function generate(
 
 /**
  * Walk the model chain with retry-on-transient. Stops early on
- * non-retryable errors (bad key/quota). Always returns the chain's
- * failure history in `failures` for diagnostics.
+ * non-retryable errors (bad key/quota) and on double-timeout
+ * (host unreachable — every model shares the same host).
  */
 export async function generateWithFallback(
   key: string, prompt: string, maxTokens: number, opts: ChainOpts = {},
@@ -120,10 +126,16 @@ export async function generateWithFallback(
         }
         return { ...last, failures };
       }
-      last = await generate(key, model, prompt, maxTokens, Math.min(6000, budget - elapsed), fetchImpl);
+      const prevWasTimeout = last?.status === 0;
+      last = await generate(key, model, prompt, maxTokens, Math.min(5000, budget - elapsed), fetchImpl);
       if (last.ok) return { ...last, failures };
       console.error(`[llm] ${model} attempt ${attempt} failed (HTTP ${last.status}): ${last.message}`);
 
+      // two straight timeouts → the host is unreachable; other models share it
+      if (last.status === 0 && prevWasTimeout) {
+        failures.push(`${model}: two timeouts — server cannot reach Google, stopping`);
+        return { ...last, failures };
+      }
       if (last.status === 200) {
         // empty/short response — a model-specific quirk; try the next model
         failures.push(`${model}: empty response`);
@@ -138,10 +150,10 @@ export async function generateWithFallback(
         failures.push(`${model}: HTTP ${last.status}`);
         return { ...last, failures };
       }
-      // transient (429 / 5xx / network / timeout): retry once, then move on
-      failures.push(`${model}: HTTP ${last.status}${attempt === 1 ? " retrying" : ""}`);
-      if (attempt >= 2) break;
-      if (Date.now() - t0 + backoff >= budget) break; // no time left to back off
+      // transient (429 / 5xx / single timeout / network): retry once, then move on
+      const willRetry = attempt < 2 && Date.now() - t0 + backoff < budget;
+      failures.push(`${model}: HTTP ${last.status}${willRetry ? " retrying" : ""}`);
+      if (!willRetry) break;
       await sleep(backoff);
     }
   }
@@ -150,6 +162,81 @@ export async function generateWithFallback(
   }
   return { ...last, failures };
 }
+
+/* ---------- connectivity probe (admin diagnostics) ----------
+   Answers "WHERE does it stall?" — DNS resolution, the Gemini API
+   itself, and a general-internet control — in under ~3.6s worst
+   case. Only used by the Test button, never in the results path. */
+
+export type ProbeOpts = {
+  fetchImpl?: typeof fetch;
+  lookup?: (host: string) => Promise<Array<{ address: string; family: number }>>;
+};
+
+async function probeGet(
+  fetchImpl: typeof fetch, url: string, timeoutMs: number, label: string, key?: string,
+): Promise<{ line: string; status: number | null; message: string }> {
+  const t0 = Date.now();
+  try {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), timeoutMs);
+    const res = await fetchImpl(url, {
+      method: "GET",
+      headers: key ? { "x-goog-api-key": key } : {},
+      signal: ctl.signal,
+    });
+    clearTimeout(timer);
+    let message = "";
+    if (!res.ok) {
+      const b = await res.text();
+      try { message = JSON.parse(b)?.error?.message || b.slice(0, 200); } catch { message = b.slice(0, 200); }
+    }
+    return { line: `${label} → HTTP ${res.status} in ${Date.now() - t0}ms`, status: res.status, message };
+  } catch (e: any) {
+    const why = e?.name === "AbortError" ? `TIMEOUT after ${timeoutMs}ms` : String(e?.message || e);
+    return { line: `${label} → ${why} (${Date.now() - t0}ms)`, status: null, message: why };
+  }
+}
+
+export async function probeConnectivity(key: string, opts: ProbeOpts = {}): Promise<{
+  lines: string; apiStatus: number | null; apiMessage: string;
+  reachable: boolean; keyRejected: boolean; hint: string;
+}> {
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const lookup = opts.lookup ?? ((host: string) => dnsPromises.lookup(host, { all: true }));
+  const parts: string[] = [];
+
+  try {
+    const t0 = Date.now();
+    const addrs = await Promise.race([
+      lookup("generativelanguage.googleapis.com"),
+      new Promise<never>((_, rej) => setTimeout(() => rej(new Error("DNS timeout")), 800)),
+    ]);
+    parts.push(`dns → ${addrs.map((a) => `v${a.family} ${a.address}`).join(", ") || "none"} (${Date.now() - t0}ms)`);
+  } catch (e: any) {
+    parts.push(`dns → FAILED: ${String(e?.message || e)}`);
+  }
+
+  const api = await probeGet(fetchImpl, "https://generativelanguage.googleapis.com/v1beta/models", 1800, "Gemini API", key);
+  parts.push(api.line);
+  const net = await probeGet(fetchImpl, "https://www.google.com/generate_204", 1000, "general internet");
+  parts.push(net.line);
+
+  const reachable = api.status !== null;
+  const internetOk = net.status !== null && net.status < 400;
+  let hint = "";
+  if (!reachable && internetOk) {
+    hint = " → the server reaches the internet but NOT Google's Gemini API (transient route problem? run Test again; if it persists check status.cloud.google.com and your Vercel function region)";
+  } else if (!reachable && !internetOk) {
+    hint = " → the server has no working outbound internet right now";
+  }
+  return {
+    lines: parts.join(" | "), apiStatus: api.status, apiMessage: api.message,
+    reachable, keyRejected: api.status === 400 || api.status === 401 || api.status === 403, hint,
+  };
+}
+
+/* ---------- prompts + production polish ---------- */
 
 function buildPrompt(args: {
   scores: ScoreResult; persona: PersonaResult; profile: Profile; bank: BankDoc; priorities: string[];
@@ -187,7 +274,7 @@ export async function polishResults(args: {
   return { text: result.text, model: result.model };
 }
 
-/* Admin diagnostic: prove the key + model chain work, with the exact error if not.
+/* Admin diagnostic: probe FIRST (fast, definitive), then chain.
    NO prefix/length pre-check — Google decides whether the key is valid. */
 export async function testAi(): Promise<
   { ok: true; model: string; ms: number; sample: string; note: string } | { ok: false; error: string }
@@ -196,14 +283,28 @@ export async function testAi(): Promise<
   if (!key) {
     return { ok: false, error: "GEMINI_API_KEY is not set on this deployment (Vercel → Settings → Environment Variables → add it, then Redeploy)." };
   }
-  const result = await generateWithFallback(key, "Reply with exactly the word: ready", 50);
+  const tip = /[\s"=]/.test(key)
+    ? ` — tip: the value contains spaces, quotes, or "=". Paste only the key itself (new keys are ~53 chars starting with "AQ."; legacy ones are 39 chars starting with "AIza").`
+    : "";
+  const t0 = Date.now();
+  const probe = await probeConnectivity(key);
+
+  // key rejected by Google itself → exact error, no need to run the chain
+  if (probe.keyRejected) {
+    return { ok: false, error: `Google rejected the key → HTTP ${probe.apiStatus}: ${probe.apiMessage} · probe: ${probe.lines}${tip}` };
+  }
+  // host unreachable → the chain would just time out; report the diagnosis instead
+  if (!probe.reachable) {
+    return { ok: false, error: `Cannot reach Google's Gemini API from this server · probe: ${probe.lines}${probe.hint}${tip}` };
+  }
+
+  const chainBudget = Math.min(5000, Math.max(2500, 8000 - (Date.now() - t0)));
+  const result = await generateWithFallback(key, "Reply with exactly the word: ready", 50, { budgetMs: chainBudget });
   if (!result.ok) {
     let error = `Model ${result.model} → HTTP ${result.status}: ${result.message}`;
     if (result.failures.length > 1) error += ` · chain: ${result.failures.join(" · ")}`;
-    if (/[\s"=]/.test(key)) {
-      error += ` — tip: the value looks like it contains spaces, quotes, or "=". Paste only the key itself (new keys are ~53 chars starting with "AQ."; legacy ones are 39 chars starting with "AIza").`;
-    }
-    return { ok: false, error };
+    error += ` · probe: ${probe.lines}`;
+    return { ok: false, error: error + tip };
   }
   return {
     ok: true, model: result.model, ms: result.ms, sample: result.text.slice(0, 80),
