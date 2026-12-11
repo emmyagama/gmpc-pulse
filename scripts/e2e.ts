@@ -115,6 +115,11 @@ async function main() {
   const repHtml = await rep.text();
   ok("report has priorities", repHtml.includes("Top three priorities"));
 
+  /* 9a. repeated complete is idempotent (never re-runs side effects / never nulls polish) */
+  const again = await j("POST", `/api/assessments/${micro.token}/complete`);
+  ok("second complete is idempotent", again.status === 200 && again.data?.alreadyCompleted === true,
+    `polished=${again.data?.polished}`);
+
   /* 9b. repolish route: graceful without AI key + per-token rate limit */
   const rp404 = await j("POST", "/api/assessments/NOPE123XYZ/repolish");
   ok("repolish unknown token 404", rp404.status === 404);

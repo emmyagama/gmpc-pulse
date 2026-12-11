@@ -25,11 +25,24 @@ type Loaded = {
   profile: any;
 };
 
+/* mirrors in the elevator: staged microcopy for the finish ride —
+   narrates what the server is actually doing while the AI works */
+const FINISH_STAGES = [
+  "Saving your final answers…",
+  "Scoring seven business areas…",
+  "Detecting your decision style…",
+  "Building your priorities…",
+  "Preparing your results…",
+];
+
 export default function Assess() {
   const [data, setData] = useState<Loaded | null>(null);
   const [sec, setSec] = useState(0);
   const [err, setErr] = useState("");
   const [saveState, setSaveState] = useState<"saved" | "saving" | "idle">("idle");
+  const [finishing, setFinishing] = useState(false); // full-screen finish ride (blocks double-submit)
+  const [stage, setStage] = useState(0);
+  const [finishErr, setFinishErr] = useState("");
   const [extra, setExtra] = useState<string[]>([]); // injected follow-ups per dim-section
   const answersRef = useRef<Answers>({});
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -50,6 +63,15 @@ export default function Assess() {
       })
       .catch((e) => setErr(e.message));
   }, []);
+
+  /* stage ticker while finishing — each line lands every ~850ms so the
+     wait reads as progress instead of a dead spinner */
+  useEffect(() => {
+    if (!finishing) return;
+    setStage(0);
+    const t = setInterval(() => setStage((s) => Math.min(s + 1, FINISH_STAGES.length - 1)), 850);
+    return () => clearInterval(t);
+  }, [finishing]);
 
   const answers = data?.answers || {};
 
@@ -145,8 +167,10 @@ export default function Assess() {
     window.scrollTo({ top: 0 });
   };
   const next = async () => {
-    if (!allAnswered) return;
+    if (!allAnswered || finishing || saveState === "saving") return; // no double-submit: a second complete() would race the first
     if (isLast) {
+      setFinishErr("");
+      setFinishing(true); // instant takeover: overlay blocks every click under it
       setSaveState("saving");
       try {
         await fetch(`/api/assessments/${data.token}`, {
@@ -156,10 +180,20 @@ export default function Assess() {
         });
         const res = await fetch(`/api/assessments/${data.token}/complete`, { method: "POST" });
         const out = await res.json();
-        if (!res.ok) { setErr(out.error || "Could not finish."); return; }
+        if (!res.ok) {
+          setFinishing(false);
+          setSaveState("saved");
+          setFinishErr(out.error || "Could not finish.");
+          return;
+        }
         localStorage.setItem("pulse_done", "1");
+        // overlay stays up until the results page paints — no flicker, no dead frame
         window.location.href = `/results/${data.token}`;
-      } catch { setErr("Network problem — your answers are saved. Try again."); }
+      } catch {
+        setFinishing(false);
+        setSaveState("saved");
+        setFinishErr("Network problem — your answers are saved.");
+      }
       return;
     }
     const n = sec + 1;
@@ -231,11 +265,16 @@ export default function Assess() {
 
       <div className="nav-btns">
         <button className="btn ghost" onClick={back}>← Back</button>
-        <button className="btn gold" onClick={next} disabled={!allAnswered}>
-          {isLast ? "See my results →" : "Next section →"}
+        <button className="btn gold" onClick={next} disabled={!allAnswered || finishing || saveState === "saving"}>
+          {isLast ? (finishing ? "Finishing…" : "See my results →") : "Next section →"}
         </button>
       </div>
       {!allAnswered && <p className="tiny center" style={{ marginTop: 10 }}>Answer every question in this section to continue.</p>}
+      {finishErr && (
+        <p className="tiny center" style={{ marginTop: 10, color: "#9B2C1F", fontWeight: 600 }}>
+          {finishErr} — your answers are saved; click “See my results →” to try again.
+        </p>
+      )}
 
       <div className="card tight" style={{ marginTop: 26, background: "transparent", borderStyle: "dashed", boxShadow: "none" }}>
         <p className="tiny" style={{ margin: 0 }}>
@@ -246,6 +285,24 @@ export default function Assess() {
           )}
         </p>
       </div>
+
+      {/* finish overlay — mirrors in the elevator: instant feedback,
+          physically blocks double-clicks, narrates the wait */}
+      {finishing && (
+        <div className="finish-overlay" role="status" aria-live="polite">
+          <div className="finish-card">
+            <svg className="pulse-ecg" viewBox="0 0 300 80" aria-hidden="true">
+              <path className="ecg-base" d="M0 40 H78 l8 -26 l10 52 l10 -26 h16 l7 -14 l9 28 l7 -14 H210 l8 10 l9 -20 l8 10 H300" />
+              <path className="ecg-run" d="M0 40 H78 l8 -26 l10 52 l10 -26 h16 l7 -14 l9 28 l7 -14 H210 l8 10 l9 -20 l8 10 H300" />
+            </svg>
+            <p className="finish-msg" key={stage}>{FINISH_STAGES[stage]}</p>
+            <div className="finish-bar"><i /></div>
+            <p className="tiny" style={{ margin: 0 }}>
+              Your answers are saved — just a few seconds.
+            </p>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

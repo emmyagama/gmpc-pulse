@@ -250,3 +250,51 @@ footer.foot .row { gap: 18px; }
   a { color: inherit; text-decoration: none; }
   @page { margin: 14mm; }
 }
+
+/* ---------- finish overlay (mirrors in the elevator) ----------
+   Full-screen takeover while complete() runs: gives instant feedback,
+   makes double-clicking physically impossible, and narrates progress
+   so the multi-second AI call feels like a short ride. */
+.finish-overlay {
+  position: fixed; inset: 0; z-index: 2000;
+  background: rgba(51, 27, 13, 0.94);
+  display: flex; align-items: center; justify-content: center;
+  padding: 24px;
+  animation: finish-fade 0.18s ease both;
+}
+.finish-card {
+  background: var(--cream);
+  border-radius: 18px;
+  padding: 36px 34px 30px;
+  max-width: 430px; width: 100%;
+  text-align: center;
+  box-shadow: 0 34px 90px rgba(0, 0, 0, 0.4);
+  animation: finish-rise 0.26s cubic-bezier(0.2, 0.8, 0.3, 1) both;
+}
+.pulse-ecg { display: block; width: min(260px, 72%); height: auto; margin: 0 auto 18px; }
+.pulse-ecg path { fill: none; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+.ecg-base { stroke: rgba(51, 27, 13, 0.14); }
+.ecg-run  { stroke: var(--gold); stroke-dasharray: 64 520; animation: ecg-chase 1.25s linear infinite; }
+@keyframes ecg-chase { from { stroke-dashoffset: 584; } to { stroke-dashoffset: 0; } }
+.finish-msg {
+  font-family: var(--serif);
+  font-size: clamp(1.1rem, 3.5vw, 1.3rem);
+  font-weight: 600; color: var(--brown);
+  margin: 0 0 4px; min-height: 1.7em;
+  animation: msg-in 0.32s ease both;
+}
+@keyframes msg-in { from { opacity: 0; transform: translateY(7px); } to { opacity: 1; transform: none; } }
+.finish-bar { height: 7px; background: rgba(51, 27, 13, 0.1); border-radius: 999px; overflow: hidden; margin: 16px 0 12px; }
+.finish-bar i {
+  display: block; height: 100%; width: 10%; border-radius: 999px;
+  background: linear-gradient(90deg, var(--gold), var(--sand));
+  animation: bar-creep 7.5s cubic-bezier(0.15, 0.55, 0.3, 1) forwards;
+}
+@keyframes bar-creep { to { width: 93%; } }
+@keyframes finish-fade { from { opacity: 0; } }
+@keyframes finish-rise { from { opacity: 0; transform: translateY(16px) scale(0.97); } }
+@media (prefers-reduced-motion: reduce) {
+  .finish-overlay, .finish-card, .finish-msg { animation: none !important; }
+  .ecg-run { animation: none !important; stroke-dasharray: none; opacity: 0.5; }
+  .finish-bar i { animation: none !important; width: 60%; }
+}

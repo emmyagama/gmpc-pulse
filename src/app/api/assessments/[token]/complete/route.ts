@@ -43,19 +43,33 @@ export async function POST(_req: Request, ctx: { params: Promise<{ token: string
   const recs = buildRecommendations(scores, persona, bank);
   const tops = topPriorities(scores, 3);
 
-  // optional AI polish (never affects scores)
-  let polish = null;
-  if (row.status !== "completed") {
-    polish = await polishResults({
-      scores, persona, profile: parse(row.profile) ?? {}, bank,
-      priorities: tops.map((t) => t.short),
+  // IDEMPOTENCY: a repeated complete (double-click / retry while the AI
+  // call is in flight) must never re-run side effects — and must never
+  // overwrite the stored AI note with null, which is exactly what the
+  // old unconditional UPDATE did on a second call.
+  if (row.status === "completed") {
+    return NextResponse.json({
+      ok: true,
+      alreadyCompleted: true,
+      overall: scores.overall,
+      band: scores.band,
+      persona,
+      priorities: tops.map((t) => ({ id: t.id, name: t.name, pct: t.pct })),
+      recommendations: recs,
+      polished: !!row.polish,
     });
   }
+
+  // optional AI polish (never affects scores)
+  const polish = await polishResults({
+    scores, persona, profile: parse(row.profile) ?? {}, bank,
+    priorities: tops.map((t) => t.short),
+  });
 
   await q(
     `UPDATE assessments
      SET status='completed', completed_at=now(), updated_at=now(),
-         scores=$2, persona=$3, polish=$4
+         scores=$2, persona=$3, polish=COALESCE($4, polish)
      WHERE token=$1`,
     [token, JSON.stringify(scores), JSON.stringify(persona),
      polish ? JSON.stringify(polish) : null]
