@@ -29,22 +29,29 @@
      null → built-in wording is used.
    Each attempt waits patiently up to ~4s (generation under load
    can take seconds; a fast timeout would false-fail).
+   Acceptance length is per path: the Test prompt expects a short
+   answer ("ready") so minTextLen=1 there; real polish paragraphs
+   must be ≥40 chars (minTextLen=40). Output budgets are generous
+   (400/700 tokens) because "thinking" models can consume small
+   budgets entirely and return empty content.
    The Test button runs a connectivity probe FIRST (dns → Gemini
    API GET → general internet control) so every failure is
    self-diagnosing: probe green + chain failing = Google-side
    load, not your setup.
 
    Model chain (Gemini Developer API):
-   · gemini-3.8-flash        — current stable flash (GA Sep 2026)
-   · gemini-3.6-flash        — Google's listed replacement for 2.0-flash
-   · gemini-3.1-flash-lite   — cheap, long-lived fallback
-   gemini-2.0-flash was shut down 2026-06-01 (404) and is NOT used.
+   · gemini-3.6-flash        — first choice (answered consistently
+   · gemini-3.1-flash-lite   — cheap long-lived fallback
+   gemini-2.0-flash: shut down 2026-06-01 (404) — never used.
+   gemini-3.8-flash: dropped from the chain after it repeatedly
+   congested on free-tier accounts (503/timeouts) while 3.6
+   answered — re-add only after live evidence says it's healthy.
    ============================================================ */
 import type { PersonaResult, ScoreResult, Profile, BankDoc } from "./engine/types";
 import { promises as dnsPromises } from "node:dns";
 
 const BASE = "https://generativelanguage.googleapis.com/v1beta/models";
-const MODELS = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.1-flash-lite"];
+const MODELS = ["gemini-3.6-flash", "gemini-3.1-flash-lite"];
 
 type Attempt =
   | { ok: true; text: string; model: string; ms: number }
@@ -57,13 +64,14 @@ export type ChainResult = ChainOk | ChainFail;
 export type ChainOpts = {
   fetchImpl?: typeof fetch; // test injection
   budgetMs?: number;        // total wall-clock cap (default 8000)
+  minTextLen?: number;      // minimum acceptable answer length (default 40)
 };
 
 const TRANSIENT = new Set([429, 500, 502, 503, 504]);
 const isTransient = (status: number) => status === 0 || TRANSIENT.has(status); // 0 = network/timeout
 
 async function generate(
-  key: string, model: string, prompt: string, maxTokens: number,
+  key: string, model: string, prompt: string, maxTokens: number, minTextLen: number,
   timeoutMs: number, fetchImpl: typeof fetch,
 ): Promise<Attempt> {
   const started = Date.now();
@@ -88,9 +96,17 @@ async function generate(
       return { ok: false, model, status: res.status, message, modelGone };
     }
     let text = "";
-    try { text = JSON.parse(bodyText)?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || ""; } catch {}
-    if (!text || text.length < 40) {
-      return { ok: false, model, status: 200, message: "Empty or too-short response", modelGone: false };
+    try {
+      const parts = JSON.parse(bodyText)?.candidates?.[0]?.content?.parts ?? [];
+      // skip "thinking" parts — only the visible answer counts
+      text = parts.filter((p: any) => !p.thought).map((p: any) => p.text || "").join("").trim();
+    } catch {}
+    if (!text || text.length < minTextLen) {
+      return {
+        ok: false, model, status: 200,
+        message: `Empty or too-short response (${text.length} chars, need ≥${minTextLen})`,
+        modelGone: false,
+      };
     }
     return { ok: true, text, model, ms: Date.now() - started };
   } catch (e: any) {
@@ -112,6 +128,7 @@ export async function generateWithFallback(
 ): Promise<ChainResult> {
   const fetchImpl = opts.fetchImpl ?? fetch;
   const budget = Math.max(1, opts.budgetMs ?? 8000);
+  const minTextLen = opts.minTextLen ?? 40;
   const t0 = Date.now();
   const failures: string[] = [];
   let last: Attempt | null = null;
@@ -127,7 +144,7 @@ export async function generateWithFallback(
         }
         return { ...last, failures };
       }
-      last = await generate(key, model, prompt, maxTokens, Math.min(4000, budget - elapsed), fetchImpl);
+      last = await generate(key, model, prompt, maxTokens, minTextLen, Math.min(4000, budget - elapsed), fetchImpl);
       if (last.ok) return { ...last, failures };
       console.error(`[llm] ${model} pass ${pass} failed (HTTP ${last.status}): ${last.message}`);
 
@@ -266,7 +283,8 @@ export async function polishResults(args: {
 }): Promise<{ text: string; model: string } | null> {
   const key = process.env.GEMINI_API_KEY?.trim();
   if (!key) return null;
-  const result = await generateWithFallback(key, buildPrompt(args), 160); // defaults: 8s budget
+  // 700 tokens: thinking models can burn small budgets and return empty content
+  const result = await generateWithFallback(key, buildPrompt(args), 700, { minTextLen: 40 });
   if (!result.ok) {
     // chain already logged every attempt as [llm] lines
     return null; // → built-in wording, results never break
@@ -298,9 +316,12 @@ export async function testAi(): Promise<
     return { ok: false, error: `Cannot reach Google's Gemini API from this server · probe: ${probe.lines}${probe.hint}${tip}` };
   }
 
-  // probe proved key + route; chain gets the remaining, generous time
+  // probe proved key + route; chain gets the remaining, generous time.
+  // minTextLen=1: the test prompt expects a SHORT answer ("ready").
   const chainBudget = Math.min(7000, Math.max(3000, 8300 - (Date.now() - t0)));
-  const result = await generateWithFallback(key, "Reply with exactly the word: ready", 50, { budgetMs: chainBudget });
+  const result = await generateWithFallback(key, "Reply with exactly the word: ready", 400, {
+    budgetMs: chainBudget, minTextLen: 1,
+  });
   if (!result.ok) {
     let error = `Model ${result.model} → HTTP ${result.status}: ${result.message}`;
     if (result.failures.length > 1) error += ` · chain: ${result.failures.join(" · ")}`;

@@ -22,7 +22,8 @@ export default function AiTestCard() {
       <p className="eyebrow" style={{ marginBottom: 8 }}>AI result polish (Google AI Studio)</p>
       <p className="tiny" style={{ marginTop: 0 }}>
         Optional: rewrites each results intro for the reader&rsquo;s industry and profile.
-        Scores are never affected. Model chain: <b>gemini-3.8-flash → gemini-3.6-flash → gemini-3.1-flash-lite</b> —
+        Scores are never affected. Model chain: <b>gemini-3.6-flash → gemini-3.1-flash-lite</b>
+        (3.8 dropped: it congested on free tier while 3.6 answered) —
         busy models (HTTP 503/429) pass straight to the next model (each attempt waits up to ~4s);
         if all are busy, results use the built-in wording (step capped at ~8s). On failure it
         prints a connectivity probe (dns → Gemini API → general internet) so every error

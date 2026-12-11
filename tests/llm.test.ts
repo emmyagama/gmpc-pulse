@@ -4,11 +4,16 @@ import { generateWithFallback, probeConnectivity } from "../src/lib/llm";
 
 /* Offline tests for the resilience chain + connectivity probe —
    no network, stubbed responses mirroring real Google behaviour:
-   503 high demand, 404 retired model, 401 bad key, network stalls. */
+   503 high demand, 404 retired model, 401 bad key, network stalls,
+   short "ready" answers, thinking-model empty content. */
 
 const OK_BODY = JSON.stringify({
   candidates: [{ content: { parts: [{ text: "ready ".repeat(12).trim() }] } }],
 });
+const READY_BODY = JSON.stringify({
+  candidates: [{ content: { parts: [{ text: "ready" }] } }],
+});
+const EMPTY_BODY = JSON.stringify({ candidates: [{ content: { parts: [] } }] });
 const ERR_BODY = (m: string) => JSON.stringify({ error: { message: m } });
 
 type StubResp = { status: number; body: string } | "network" | "abort";
@@ -42,7 +47,7 @@ test("busy model (503) → straight to the next model, no wasted retry", async (
   const r = await generateWithFallback("AQ.test-key", "prompt", 50, { ...OPTS, fetchImpl });
   assert.equal(r.ok, true);
   if (r.ok) {
-    assert.equal(r.model, "gemini-3.6-flash"); // fell through 3.8 → 3.6 on the FIRST 503
+    assert.equal(r.model, "gemini-3.1-flash-lite"); // 3.6 busy → fell through on the FIRST 503
     assert.equal(r.failures.length, 1);
     assert.ok(r.text.length >= 40);
   }
@@ -63,43 +68,43 @@ test("401 bad key → stops immediately, does not burn the chain", async () => {
 
 test("404 retired model → skips to next model without retrying the dead one", async () => {
   const { fetchImpl, calls } = stub([
-    { status: 404, body: ERR_BODY("models/gemini-3.8-flash is not found for API version v1beta") },
+    { status: 404, body: ERR_BODY("models/gemini-3.6-flash is not found for API version v1beta") },
     { status: 200, body: OK_BODY },
   ]);
   const r = await generateWithFallback("k", "prompt", 50, { ...OPTS, fetchImpl });
   assert.equal(r.ok, true);
-  if (r.ok) assert.equal(r.model, "gemini-3.6-flash");
+  if (r.ok) assert.equal(r.model, "gemini-3.1-flash-lite");
   assert.equal(calls.length, 2); // no retry on 404 — straight to model 2
 });
 
-test("every model busy (503 ×6) → two full passes, failure history lists all attempts", async () => {
+test("every model busy (503 ×4) → two full passes, failure history lists all attempts", async () => {
   const busy = { status: 503, body: ERR_BODY("high demand") };
-  const { fetchImpl, calls } = stub([busy, busy, busy, busy, busy, busy]);
+  const { fetchImpl, calls } = stub([busy, busy, busy, busy]);
   const r = await generateWithFallback("k", "prompt", 50, { ...OPTS, fetchImpl });
   assert.equal(r.ok, false);
   if (!r.ok) {
     assert.equal(r.model, "gemini-3.1-flash-lite"); // died on the last model of pass 2
-    assert.equal(r.failures.length, 6);             // 3 models × 2 passes
+    assert.equal(r.failures.length, 4);             // 2 models × 2 passes
     assert.ok(r.failures.some((f) => f.includes("2nd try")));
   }
-  assert.equal(calls.length, 6);
+  assert.equal(calls.length, 4);
 });
 
 test("single timeout → advances to next model (might just be a blip)", async () => {
   const { fetchImpl, calls } = stub(["abort", { status: 200, body: OK_BODY }]);
   const r = await generateWithFallback("k", "prompt", 50, { ...OPTS, fetchImpl });
   assert.equal(r.ok, true);
-  if (r.ok) assert.equal(r.model, "gemini-3.6-flash"); // recovered on model 2
+  if (r.ok) assert.equal(r.model, "gemini-3.1-flash-lite");
   assert.equal(calls.length, 2);
 });
 
 test("busy pass 1 → second chance in pass 2 succeeds", async () => {
   const busy = { status: 503, body: ERR_BODY("high demand") };
-  const { fetchImpl, calls } = stub([busy, busy, busy, { status: 200, body: OK_BODY }]);
+  const { fetchImpl, calls } = stub([busy, busy, { status: 200, body: OK_BODY }]);
   const r = await generateWithFallback("k", "prompt", 50, { ...OPTS, fetchImpl });
   assert.equal(r.ok, true);
-  if (r.ok) assert.equal(r.model, "gemini-3.8-flash"); // 3.8 got its second chance and answered
-  assert.equal(calls.length, 4);
+  if (r.ok) assert.equal(r.model, "gemini-3.6-flash"); // 3.6 got its second chance and answered
+  assert.equal(calls.length, 3);
 });
 
 test("TWO consecutive timeouts → stops the chain (host unreachable)", async () => {
@@ -120,6 +125,33 @@ test("budget cap stops the chain (never blocks assessment completion)", async ()
   if (!r.ok) assert.equal(r.status, 503); // reports the real error, not a crash
   assert.equal(calls.length, 1); // budget checked before any further attempt
   assert.ok(r.failures.some((f) => f.includes("budget")));
+});
+
+test("short test answer \"ready\" accepted only when minTextLen allows it", async () => {
+  // with minTextLen=1 (the Test path) a correct 5-char "ready" is a SUCCESS
+  const a = stub([{ status: 200, body: READY_BODY }]);
+  const r1 = await generateWithFallback("k", "Reply with exactly the word: ready", 400, {
+    ...OPTS, fetchImpl: a.fetchImpl, minTextLen: 1,
+  });
+  assert.equal(r1.ok, true);
+  if (r1.ok) assert.equal(r1.text, "ready");
+
+  // with the default minTextLen=40 (the polish path) the same answer is rejected
+  const b = stub([{ status: 200, body: READY_BODY }]);
+  const r2 = await generateWithFallback("k", "prompt", 700, { ...OPTS, fetchImpl: b.fetchImpl });
+  assert.equal(r2.ok, false);
+  if (!r2.ok) {
+    assert.equal(r2.status, 200);
+    assert.match(r2.message, /5 chars, need ≥40/); // diagnostic shows the real length
+  }
+});
+
+test("thinking-model empty content (0 chars) is rejected with a clear count", async () => {
+  const { fetchImpl, calls } = stub([{ status: 200, body: EMPTY_BODY }, { status: 200, body: OK_BODY }]);
+  const r = await generateWithFallback("k", "prompt", 700, { ...OPTS, fetchImpl });
+  assert.equal(r.ok, true); // empty on 3.6 → advanced to 3.1-lite which answered
+  if (r.ok) assert.equal(r.model, "gemini-3.1-flash-lite");
+  assert.equal(calls.length, 2);
 });
 
 test("probe: API timeout + working internet → pinpointed diagnosis", async () => {
