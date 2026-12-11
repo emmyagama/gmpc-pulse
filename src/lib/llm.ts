@@ -5,7 +5,21 @@
    failures fall back silently to authored copy — but they are
    LOGGED so Vercel logs show exactly why.
 
-   Model chain (Gemini Developer API, AI Studio keys):
+   Keys (checked against Google's docs, Dec 2026):
+   · New AI Studio keys (since 2026-05-28) are "auth keys":
+     start with "AQ.", ~53 chars, Gemini-only by default.
+   · Legacy "AIza…" standard keys (39 chars) are being retired
+     (unrestricted rejected since 2026-06-19; all standard keys
+     rejected as of Sep 2026).
+   → NEVER validate a key by prefix or length. Google's API is
+     the only authority; it returns a precise error if the key
+     is wrong, and we surface that error verbatim.
+
+   Auth transport: x-goog-api-key HEADER (Google's documented
+   method). New AQ. keys fail with the legacy ?key= query param
+   (reported 404), and the header keeps the key out of URLs/logs.
+
+   Model chain (Gemini Developer API):
    · gemini-3.8-flash        — current stable flash (GA Sep 2026)
    · gemini-3.6-flash        — Google's listed replacement for 2.0-flash
    · gemini-3.1-flash-lite   — cheap, long-lived fallback
@@ -27,9 +41,9 @@ async function generate(key: string, model: string, prompt: string, maxTokens: n
   try {
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), 12000);
-    const res = await fetch(`${BASE}/${model}:generateContent?key=${encodeURIComponent(key)}`, {
+    const res = await fetch(`${BASE}/${model}:generateContent`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "x-goog-api-key": key },
       signal: ctl.signal,
       body: JSON.stringify({
         contents: [{ parts: [{ text: prompt }] }],
@@ -107,7 +121,8 @@ export async function polishResults(args: {
   return { text: result.text, model: result.model };
 }
 
-/* Admin diagnostic: prove the key + model chain work, with the exact error if not. */
+/* Admin diagnostic: prove the key + model chain work, with the exact error if not.
+   NO prefix/length pre-check — Google decides whether the key is valid. */
 export async function testAi(): Promise<
   { ok: true; model: string; ms: number; sample: string } | { ok: false; error: string }
 > {
@@ -115,12 +130,14 @@ export async function testAi(): Promise<
   if (!key) {
     return { ok: false, error: "GEMINI_API_KEY is not set on this deployment (Vercel → Settings → Environment Variables → add it, then Redeploy)." };
   }
-  if (key.length < 30 || !key.startsWith("AIza")) {
-    return { ok: false, error: `Key looks wrong: it should start with "AIza" and be ~39 characters (yours is ${key.length} chars). Check for spaces or a truncated paste.` };
-  }
   const result = await generateWithFallback(key, "Reply with exactly the word: ready", 50);
   if (!result.ok) {
-    return { ok: false, error: `Model ${result.model} → HTTP ${result.status}: ${result.message}` };
+    let error = `Model ${result.model} → HTTP ${result.status}: ${result.message}`;
+    // Helpful hint ONLY on failure, never a blocking format check:
+    if (/[\s"=]/.test(key)) {
+      error += ` — tip: the value looks like it contains spaces, quotes, or "=". Paste only the key itself (new keys are ~53 chars starting with "AQ."; legacy ones are 39 chars starting with "AIza").`;
+    }
+    return { ok: false, error };
   }
   return { ok: true, model: result.model, ms: result.ms, sample: result.text.slice(0, 80) };
 }
